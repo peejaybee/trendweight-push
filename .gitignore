@@ -1,0 +1,4 @@
+.vscode
+.env
+client_secret.json
+token.json
