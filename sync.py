@@ -13,6 +13,7 @@ SCOPES = ['https://www.googleapis.com/auth/googlehealth.health_metrics_and_measu
 # FIXED: Set exact API ingestion endpoint
 TRENDWEIGHT_API_URL = "https://trendweight.com/api/v1/measurements/manual"
 TRENDWEIGHT_API_KEY = os.environ.get("TRENDWEIGHT_API_KEY")
+TRENDWEIGHT_BATCH_LIMIT = 1000
 
 
 def get_google_health_credentials():
@@ -112,20 +113,67 @@ def push_to_trendweight(weight_entries, bodyfat_entries=None):
             timestring = local_time.strftime('%Y-%m-%d')
             bodyfats[timestring] = bodyfat
 
-    for ts in timestamps:
-        payload = {
-            "weight": weights[ts],
-            "fatRatio": bodyfats[ts] if ts in bodyfats else "null",
-            "date": ts,
-        }
+    entries = []
+    for ts in sorted(timestamps):
+        weight = weights[ts]
+        if not (0 < weight < 700):
+            print(f"Skipping invalid weight ({weight} kg) for {ts}.")
+            continue
 
-        res = requests.put(f'{TRENDWEIGHT_API_URL}/{ts}',
-                           headers=headers, json=payload)
-        if res.status_code == 201 or res.status_code == 200:
+        fat_ratio = bodyfats.get(ts)
+        if fat_ratio is not None and not (0 < fat_ratio < 1):
             print(
-                f"Successfully synced {payload['weight']} kg and body fat {payload['fatRatio'] * 100}% into TrendWeight from {ts}.")
+                f"Ignoring out-of-range body fat ({fat_ratio * 100:g}%) for {ts}.")
+            fat_ratio = None
+
+        entries.append({
+            "date": ts,
+            "weight": weight,
+            "fatRatio": fat_ratio,
+        })
+
+    failed_response = None
+    for i in range(0, len(entries), TRENDWEIGHT_BATCH_LIMIT):
+        batch = entries[i:i + TRENDWEIGHT_BATCH_LIMIT]
+        res = requests.post(TRENDWEIGHT_API_URL,
+                            headers=headers, json=batch, timeout=30)
+        if res.status_code in (200, 201):
+            for entry in batch:
+                fat_str = (
+                    f" and body fat {round(entry['fatRatio'] * 100, 2):g}%"
+                    if entry['fatRatio'] is not None
+                    else ""
+                )
+                print(
+                    f"Successfully synced {entry['weight']} kg{fat_str} into TrendWeight from {entry['date']}.")
         else:
-            print(f"Failed entry: {res.text}")
+            failed_response = res
+            batch_range = f"{batch[0]['date']}..{batch[-1]['date']}"
+            try:
+                error_body = res.json()
+            except ValueError:
+                error_body = None
+
+            if isinstance(error_body, dict):
+                print(
+                    f"Batch update failed ({res.status_code}) for {batch_range}: {error_body.get('error', error_body)}")
+                for item_err in error_body.get("errors") or []:
+                    idx = item_err.get("index")
+                    date_str = (
+                        batch[idx]["date"]
+                        if isinstance(idx, int) and 0 <= idx < len(batch)
+                        else f"index {idx}"
+                    )
+                    print(f"  - {date_str}: {item_err.get('error')}")
+            else:
+                print(
+                    f"Batch update failed ({res.status_code}) for {batch_range}: {res.text[:500]}")
+
+            if res.status_code in (401, 403):
+                break
+
+    if failed_response is not None:
+        failed_response.raise_for_status()
 
 
 if __name__ == "__main__":
